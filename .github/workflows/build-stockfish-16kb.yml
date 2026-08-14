@@ -1,0 +1,79 @@
+name: Build 16KB-aligned Stockfish for Android
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout official Stockfish source (sf_18)
+        uses: actions/checkout@v4
+        with:
+          repository: official-stockfish/Stockfish
+          ref: sf_18
+          path: stockfish-src
+
+      - name: Set up Android NDK r28 (16KB-page-size linker default)
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r28c
+          add-to-path: false
+
+      - name: Download NNUE network weights
+        working-directory: stockfish-src/src
+        run: make net
+
+      - name: Build android-armv8 with explicit 16KB page-size linker flags
+        working-directory: stockfish-src/src
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          export PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          make build ARCH=armv8 COMP=ndk \
+            LDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+          make strip ARCH=armv8 COMP=ndk
+
+      - name: Verify every PT_LOAD segment is actually 16KB-aligned (not just the metadata field)
+        working-directory: stockfish-src/src
+        run: |
+          python3 - <<'PYEOF'
+          import struct, sys
+          path = "stockfish"
+          with open(path, "rb") as f:
+              data = f.read()
+          assert data[:4] == b"\x7fELF", "not an ELF file"
+          e_phoff = struct.unpack_from("<Q", data, 0x20)[0]
+          e_phentsize = struct.unpack_from("<H", data, 0x36)[0]
+          e_phnum = struct.unpack_from("<H", data, 0x38)[0]
+          PT_LOAD = 1
+          ok = True
+          found_load = False
+          for i in range(e_phnum):
+              off = e_phoff + i * e_phentsize
+              p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align = struct.unpack_from("<IIQQQQQQ", data, off)
+              if p_type == PT_LOAD:
+                  found_load = True
+                  congruent = (p_vaddr - p_offset) % 16384 == 0
+                  print(f"LOAD offset={p_offset:#x} vaddr={p_vaddr:#x} align={p_align} congruent_mod_16384={congruent}")
+                  if p_align < 16384 or not congruent:
+                      ok = False
+          if not found_load:
+              print("FAIL: no PT_LOAD segments found at all")
+              sys.exit(1)
+          if not ok:
+              print("FAIL: binary is NOT fully 16KB-aligned")
+              sys.exit(1)
+          print("PASS: all PT_LOAD segments are properly 16KB-aligned")
+          PYEOF
+
+      - name: Package as libstockfish.so
+        run: cp stockfish-src/src/stockfish libstockfish.so
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libstockfish-16kb-aligned
+          path: libstockfish.so
