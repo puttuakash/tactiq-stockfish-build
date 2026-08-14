@@ -33,8 +33,13 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
           export PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          # LDFLAGS set on the make command line takes total precedence over the
+          # Makefile's own "LDFLAGS += -static-libstdc++" for COMP=ndk (GNU Make
+          # command-line vars are never appended to, only replaced) -- so that flag
+          # must be included here explicitly, or the binary links against
+          # libc++_shared.so at runtime, which isn't packaged in the APK.
           make build ARCH=armv8 COMP=ndk \
-            LDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
+            LDFLAGS="-static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384"
           make strip ARCH=armv8 COMP=ndk
 
       - name: Verify every PT_LOAD segment is actually 16KB-aligned (not just the metadata field)
@@ -69,6 +74,15 @@ jobs:
               sys.exit(1)
           print("PASS: all PT_LOAD segments are properly 16KB-aligned")
           PYEOF
+
+      - name: Verify the binary does not depend on libc++_shared.so (must be statically linked)
+        working-directory: stockfish-src/src
+        run: |
+          if $ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf -d stockfish | grep -q libc++_shared.so; then
+            echo "FAIL: binary still dynamically depends on libc++_shared.so"
+            exit 1
+          fi
+          echo "PASS: no dependency on libc++_shared.so"
 
       - name: Package as libstockfish.so
         run: cp stockfish-src/src/stockfish libstockfish.so
